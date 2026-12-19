@@ -35,6 +35,12 @@ part 'part_memorize.dart';
 part 'part_journal.dart';
 part 'part_charity.dart';
 part 'part_search.dart';
+part 'part_offline.dart';
+part 'part_quiz.dart';
+part 'part_mosques.dart';
+part 'part_assistant.dart';
+part 'part_family.dart';
+part 'part_extra.dart';
 
 const kRepo = String.fromEnvironment('REPO');
 const kBuild = int.fromEnvironment('BUILD', defaultValue: 0);
@@ -395,6 +401,12 @@ Future<void> _reschedule() async {
     final msg = sadaqaMessage(day);
     if (msg == null) continue;
     await al(8500000 + dayIdx(day), 'وقت الصدقة 🤲', msg, day.add(Duration(minutes: s.n('sTime', 540))), det: missND(msg), pl: 'sadaqa', snd: 'sadaqa');
+  }
+  // تنبيهات الميزات الجديدة (كلها اختيارية ومعطّلة افتراضيًا)
+  try {
+    await smartSchedule((id, t, b, w) => at(id, t, b, w));
+  } catch (e) {
+    lastErr = 'smart: $e';
   }
 }
 
