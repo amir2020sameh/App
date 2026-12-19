@@ -252,6 +252,7 @@ class _DashS extends State<Dashboard> {
                             Text(hijriNow(), style: const TextStyle(color: gold, fontSize: 14, fontWeight: FontWeight.w600)),
                           ]))),
                 ])),
+                IconButton(tooltip: 'بحث', icon: const Icon(Icons.search_rounded, color: Colors.white), onPressed: () => go(const SearchPage())),
                 IconButton(
                     tooltip: 'الإعدادات',
                     icon: const Icon(Icons.settings_rounded, color: Colors.white),
@@ -296,6 +297,7 @@ class _DashS extends State<Dashboard> {
     if (missed > 0) out.add(('صلوات فائتة', 'عندك $missed صلاة تنتظر القضاء هذا الأسبوع', Icons.history_rounded, const MissedPage()));
     if (n.hour < 12 && adhkarFrac('أذكار الصباح') < 1) out.add(('أذكار الصباح', 'لم تكملها اليوم بعد', Icons.wb_sunny_rounded, const Adhkar('أذكار الصباح')));
     if (n.hour >= 15 && adhkarFrac('أذكار المساء') < 1) out.add(('أذكار المساء', 'لم تكملها اليوم بعد', Icons.nights_stay_rounded, const Adhkar('أذكار المساء')));
+    if (mpSurah() != 0 && mpAssign() != null && mpTodayCount() < mpPer()) out.add(('مخطط الحفظ', 'هدف اليوم: ${mpPer()} آية (حفظت ${mpTodayCount()})', Icons.psychology_rounded, const MemorizePage()));
     if (!wirdDone(n)) out.add(('ورد اليوم', 'لم تسجّل ورد اليوم بعد', Icons.event_available_rounded, const WirdPage()));
     return out.take(3).toList();
   }
