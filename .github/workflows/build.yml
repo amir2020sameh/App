@@ -101,7 +101,7 @@ jobs:
           cp -r lib /tmp/lib_src
           flutter create . --platforms android --project-name muslim_app --org com.muslim
           cp -r /tmp/lib_src/. lib/
-          flutter pub add adhan geolocator shared_preferences flutter_compass quran timezone audioplayers record whisper_flutter_new file_picker:^8.1.2 path_provider permission_handler url_launcher flutter_local_notifications:17.2.4 speech_to_text:^7.0.0
+          flutter pub add flutter_map:^7.0.2 latlong2:^0.9.1 adhan geolocator shared_preferences flutter_compass quran timezone audioplayers record whisper_flutter_new file_picker:^8.1.2 path_provider permission_handler url_launcher flutter_local_notifications:17.2.4 speech_to_text:^7.0.0
           flutter pub add --dev flutter_launcher_icons
           mkdir -p assets/sounds assets/data android/app/src/main/res/raw
           cat > android/app/src/main/res/raw/keep.xml <<'K'
@@ -832,7 +832,7 @@ jobs:
           cp -r lib /tmp/lib_src
           flutter create . --platforms ios --project-name muslim_app --org com.muslim
           cp -r /tmp/lib_src/. lib/
-          flutter pub add adhan geolocator shared_preferences flutter_compass quran timezone audioplayers record whisper_flutter_new file_picker:^8.1.2 path_provider permission_handler url_launcher flutter_local_notifications:17.2.4 speech_to_text:^7.0.0
+          flutter pub add flutter_map:^7.0.2 latlong2:^0.9.1 adhan geolocator shared_preferences flutter_compass quran timezone audioplayers record whisper_flutter_new file_picker:^8.1.2 path_provider permission_handler url_launcher flutter_local_notifications:17.2.4 speech_to_text:^7.0.0
           mkdir -p assets/data
           python3 - <<'PYA'
           s = open('pubspec.yaml').read()
@@ -895,7 +895,9 @@ jobs:
           pip install -q transformers numpy huggingface_hub safetensors
           git clone --depth 1 https://github.com/ggerganov/whisper.cpp
           git clone --depth 1 https://github.com/openai/whisper
-          python3 -c "from huggingface_hub import snapshot_download as s; s('tarteel-ai/whisper-base-ar-quran', local_dir='hf', allow_patterns=['*.json','*.txt','model.safetensors'])"
+          python3 -c "from huggingface_hub import snapshot_download as s; s('tarteel-ai/whisper-base-ar-quran', local_dir='hf', allow_patterns=['*.json','*.txt','model.safetensors','pytorch_model.bin'])"
+          ls -la hf
+          [ -f hf/model.safetensors ] || [ -f hf/pytorch_model.bin ] || { echo 'No weights file found in hf/ - see listing above'; exit 1; }
           mkdir out
           python3 whisper.cpp/models/convert-h5-to-ggml.py hf whisper out
           cp out/ggml-model.bin ggml-base.bin

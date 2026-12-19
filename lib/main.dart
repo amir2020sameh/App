@@ -14,6 +14,8 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:record/record.dart';
 import 'package:whisper_flutter_new/whisper_flutter_new.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:flutter_map/flutter_map.dart' show FlutterMap, MapController, MapOptions, TileLayer, MarkerLayer, Marker, RichAttributionWidget, TextSourceAttribution;
+import 'package:latlong2/latlong.dart' show LatLng;
 import 'package:quran/quran.dart' as quran;
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:speech_to_text/speech_recognition_error.dart' show SpeechRecognitionError;
