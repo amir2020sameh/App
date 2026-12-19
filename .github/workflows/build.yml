@@ -1,0 +1,895 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  data:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Fetch hadith data
+        run: |
+          python3 - <<'PYD'
+          import json, urllib.request, os
+          os.makedirs('assets/data', exist_ok=True)
+          def get(u):
+              for _ in range(3):
+                  try:
+                      return urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': 'x'}), timeout=90).read()
+                  except Exception:
+                      pass
+              return None
+          H = 'https://raw.githubusercontent.com/fawazahmed0/hadith-api/1/editions/ara-%s.min.json'
+          for name in ['nawawi', 'qudsi', 'bukhari', 'muslim']:
+              b = get(H % name)
+              if not b:
+                  print('missing', name)
+                  continue
+              out = []
+              for h in json.loads(b)['hadiths']:
+                  n = h['hadithnumber']
+                  n = int(n) if float(n).is_integer() else n
+                  tx = h['text'].strip()
+                  if tx:
+                      out.append([n, tx])
+              json.dump(out, open('assets/data/hadith_%s.json' % name, 'w', encoding='utf-8'), ensure_ascii=False, separators=(',', ':'))
+              print(name, len(out))
+          PYD
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appdata
+          path: assets/data
+
+  build:
+    needs: data
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download app data
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: appdata
+          path: assets/data
+
+      - name: Check app data
+        run: ls -la assets/data || echo "NO DATA FILES"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Persistent signing key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ~/.android
+          REPO=${{ github.repository }}
+          ID=$(gh api "repos/$REPO/releases?per_page=100" -q '.[] | select(.draft and .name=="signing-key") | .assets[] | select(.name=="debug.keystore") | .id' | head -n1 || true)
+          if [ -n "$ID" ]; then
+            gh api "repos/$REPO/releases/assets/$ID" -H "Accept: application/octet-stream" > ~/.android/debug.keystore
+            keytool -list -keystore ~/.android/debug.keystore -storepass android > /dev/null || { echo "Stored signing key is corrupted"; exit 1; }
+          else
+            keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=Muslim,O=Muslim,C=EG"
+            gh release create signing-key ~/.android/debug.keystore --draft --title signing-key --notes "Private signing key. Do NOT publish or delete."
+          fi
+          echo "Signing key fingerprint (must be identical in every build):"
+          keytool -list -v -keystore ~/.android/debug.keystore -storepass android | grep -E "SHA256"
+
+      - name: Create Android project around lib/main.dart
+        run: |
+          cp -r lib /tmp/lib_src
+          flutter create . --platforms android --project-name muslim_app --org com.muslim
+          cp -r /tmp/lib_src/. lib/
+          flutter pub add adhan geolocator shared_preferences flutter_compass quran timezone audioplayers record whisper_flutter_new file_picker:^8.1.2 path_provider permission_handler url_launcher flutter_local_notifications:17.2.4 speech_to_text:^7.0.0
+          flutter pub add --dev flutter_launcher_icons
+          mkdir -p assets/sounds assets/data android/app/src/main/res/raw
+          cat > android/app/src/main/res/raw/keep.xml <<'K'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@raw/*,@mipmap/*,@drawable/*" />
+          K
+          mkdir -p sounds
+          git clone --depth 1 https://github.com/abodehq/Athan-MP3 /tmp/athan || echo "adhan repo unavailable"
+          for f in "Athan Makkah" "Athan Mishary Alafasi" "Athan Abed Albase6" "Athan Mohammad Almenshawy" "Athan Mohammad Ref3at" "Athan Nasser Alqatami" "Athan Mansoor Az-Zahrani" "Athan Al-fajer - Malek chebae"; do
+            n=$(echo "$f" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '_' | tr -s '_')
+            [ -f "/tmp/athan/Sounds/$f.mp3" ] && cp "/tmp/athan/Sounds/$f.mp3" "sounds/$n.mp3" || true
+          done
+          if [ -f sounds/links.txt ]; then
+            while read -r name url; do
+              if [[ -n "$name" && -n "$url" && "$name" != \#* ]]; then
+                curl -fsSL --max-time 180 -o "sounds/$name.mp3" "$url" || echo "skip $name"
+              fi
+            done < sounds/links.txt
+          fi
+          pip install -q numpy scipy || echo "numpy/scipy unavailable: using metadata fallback"
+          cat > /tmp/trim_adhan.py <<'TRIMPY'
+          #!/usr/bin/env python3
+          """Cut the spoken website tag from the end of adhan files.
+          Detection 1 (robust): audio fingerprint of the tvquran tag, taken from the reference file at build time.
+          Detection 2 (fallback): tvquran in the file metadata -> cut the last ~7s at the silence before the tag.
+          usage: trim_adhan.py in.mp3 out.mp3"""
+          import subprocess, re, sys, os
+          try:
+              import numpy as np
+              from scipy.signal import fftconvolve
+          except Exception:
+              np = None
+          SR = 8000
+          REF = '/tmp/athan/Sounds/Athan Mishary Alafasi.mp3'
+
+          def probe(f):
+              o = subprocess.run(['ffmpeg', '-hide_banner', '-i', f], capture_output=True).stderr.decode('latin1')
+              d = re.search(r'Duration: (\d+):(\d+):([\d.]+)', o)
+              return int(d[1]) * 3600 + int(d[2]) * 60 + float(d[3]), ('tvquran' in o.lower())
+
+          def pcm(f, start=0.0):
+              raw = subprocess.run(['ffmpeg', '-v', 'quiet', '-ss', f'{start:.2f}', '-i', f, '-vn', '-ac', '1', '-ar', str(SR), '-f', 's16le', '-'], capture_output=True).stdout
+              return np.frombuffer(raw, dtype=np.int16).astype(float) / 32768
+
+          _ref = None
+          def ref():
+              global _ref
+              if _ref is None:
+                  _ref = False
+                  if np is not None and os.path.exists(REF):
+                      d, _ = probe(REF)
+                      x = pcm(REF, max(0, d - 12))
+                      r = x[-int(6.5 * SR):-int(1.0 * SR)]
+                      r = r - r.mean()
+                      _ref = (r / (np.linalg.norm(r) + 1e-9), 6.5)
+              return _ref
+
+          def fingerprint_cut(f, d):
+              r = ref()
+              if not r: return None
+              t, lead = r
+              start = max(0, d - 45)
+              x = pcm(f, start)
+              if len(x) < len(t): return None
+              c = fftconvolve(x, t[::-1], mode='valid')
+              e = np.sqrt(fftconvolve(x ** 2, np.ones(len(t)), mode='valid')) + 1e-9
+              rr = np.abs(c / e)
+              i = int(np.argmax(rr))
+              if rr[i] < 0.6: return None
+              return start + i / SR - 0.3          # match start (tag content) minus a margin: lands in the gap before the tag
+
+          def silence_cut(f, d):
+              for nz, md in (('-42dB', 0.3), ('-38dB', 0.25), ('-34dB', 0.2)):
+                  o = subprocess.run(['ffmpeg', '-hide_banner', '-i', f, '-af', f'silencedetect=noise={nz}:d={md}', '-f', 'null', '-'], capture_output=True).stderr.decode('latin1')
+                  st = [float(x) for x in re.findall(r'silence_start: ([\d.]+)', o)]
+                  en = [float(x) for x in re.findall(r'silence_end: ([\d.]+)', o)]
+                  for s, e in zip(st, en):
+                      if d - 9.5 <= s <= d - 6.3: return (s + e) / 2
+              return d - 7.0
+
+          src, dst = sys.argv[1], sys.argv[2]
+          d, tag = probe(src)
+          cut = None
+          try:
+              cut = fingerprint_cut(src, d)
+          except Exception as ex:
+              print('fingerprint failed:', ex)
+          how = 'fingerprint'
+          if cut is None and tag:
+              cut, how = silence_cut(src, d), 'metadata'
+          args = ['ffmpeg', '-loglevel', 'error', '-y', '-i', src, '-vn', '-map_metadata', '-1', '-ac', '1', '-b:a', '48k']
+          if cut is not None:
+              args += ['-t', f'{cut:.2f}', '-af', f'afade=t=out:st={max(cut - 0.5, 0):.2f}:d=0.5']
+              print(f'trimmed ({how}) {os.path.basename(src)}: {d:.1f}s -> {cut:.1f}s')
+          else:
+              print(f'kept {os.path.basename(src)}: {d:.1f}s')
+          subprocess.run(args + [dst], check=True)
+          TRIMPY
+          if ls sounds/*.mp3 >/dev/null 2>&1; then
+            sudo apt-get install -y -qq ffmpeg
+            for f in sounds/*.mp3; do
+              n=$(basename "$f" .mp3 | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_\n' '_')
+              python3 /tmp/trim_adhan.py "$f" "assets/sounds/$n.mp3" || cp "$f" "assets/sounds/$n.mp3"
+            done
+          fi
+          mkdir -p assets/alerts
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=880:duration=0.30" -f lavfi -i "sine=frequency=1175:duration=0.30" -f lavfi -i "sine=frequency=1568:duration=0.30" -f lavfi -i "sine=frequency=1175:duration=0.30" -f lavfi -i "sine=frequency=1568:duration=0.80" -filter_complex "[0][1][2][3][4]concat=n=5:v=0:a=1,afade=t=out:st=1.4:d=0.3,volume=0.9" -ac 1 -b:a 64k assets/alerts/chime.mp3
+          SRC="/tmp/athan/Sounds/Athan Makkah.mp3"
+          cut() { ffmpeg -loglevel error -y -ss $1 -to $2 -i "$SRC" -vn -ac 1 -b:a 64k "assets/alerts/$3.mp3"; }
+          cut 105.8 116.8 hayya
+          cut 0.3 12.1 takbir
+          cut 68.2 81.0 shahada
+          cut 190.1 201.0 tahlil
+          for i in 0 1 2 3 4; do for k in soon missed remind; do cp assets/alerts/hayya.mp3 assets/alerts/${k}_$i.mp3; done; done
+          for k in chime fast sadaqa qada zikr_1 zikr_3 zikr_4; do cp assets/alerts/takbir.mp3 assets/alerts/$k.mp3; done
+          cp assets/alerts/shahada.mp3 assets/alerts/zikr_0.mp3
+          cp assets/alerts/tahlil.mp3 assets/alerts/zikr_2.mp3
+          dl() { curl -fsSL --retry 3 --max-time 120 -o /tmp/z.mp3 "https://raw.githubusercontent.com/rn0x/Adhkar-json/main/audio/$1.mp3" || { echo "DHIKR AUDIO FAILED $1"; exit 1; }; ffmpeg -loglevel error -y -t $3 -i /tmp/z.mp3 -af "afade=t=out:st=$(python3 -c "print($3-0.15)"):d=0.15" "assets/alerts/$2.mp3"; }
+          dl 98 zikr_0 4.7
+          dl 91 zikr_3 3.2
+          dl 96 zikr_4 4.2
+          if [ -f sounds/voice/links.txt ]; then
+            while read -r name url; do
+              if [[ -n "$name" && -n "$url" && "$name" != \#* ]]; then
+                curl -fsSL --max-time 180 -o "assets/alerts/$name.mp3" "$url" || { echo "BAD LINK $name"; exit 1; }
+              fi
+            done < sounds/voice/links.txt
+          fi
+          if ls sounds/voice/*.mp3 >/dev/null 2>&1; then cp sounds/voice/*.mp3 assets/alerts/; fi
+          test -f assets/sounds/athan_makkah.mp3 || { echo "ADHAN FILES MISSING"; exit 1; }
+          sed -i 's/^flutter:/flutter:\n  assets:\n    - assets\/sounds\/\n    - assets\/alerts\/\n    - assets\/data\//' pubspec.yaml
+          mkdir -p assets/fonts
+          curl -fsSL -o assets/fonts/Quran.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/amiriquran/AmiriQuran-Regular.ttf || echo "font download failed"
+          curl -fsSL -o assets/fonts/Quran2.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf || cp assets/fonts/Quran.ttf assets/fonts/Quran2.ttf
+          curl -fsSL -o assets/fonts/Quran3.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/scheherazadenew/ScheherazadeNew-Regular.ttf || cp assets/fonts/Quran.ttf assets/fonts/Quran3.ttf
+          curl -fsSL -o assets/fonts/Quran4.ttf https://raw.githubusercontent.com/raflyfahrezi/KFGQPC-Uthmanic-Script-HAFS-Regular/master/arabic.otf || cp assets/fonts/Quran.ttf assets/fonts/Quran4.ttf
+          curl -fsSL -o assets/fonts/Quran5.ttf https://raw.githubusercontent.com/AbuYusof/Quran-Fonts-HAFS-Uthmanic-Colored-By-Tajweed-Ruls/main/Fonts/KFGQPCHAFSColored-Bold.ttf || cp assets/fonts/Quran.ttf assets/fonts/Quran5.ttf
+          python3 - <<'PYF'
+          import os
+          f = 'assets/fonts/Quran.ttf'
+          if os.path.exists(f) and os.path.getsize(f) > 50000:
+              s = open('pubspec.yaml').read()
+              s = s.replace('\nflutter:\n', '\nflutter:\n  fonts:\n    - family: QuranFont\n      fonts:\n        - asset: assets/fonts/Quran.ttf\n    - family: QuranFont2\n      fonts:\n        - asset: assets/fonts/Quran2.ttf\n    - family: QuranFont3\n      fonts:\n        - asset: assets/fonts/Quran3.ttf\n    - family: QuranFont4\n      fonts:\n        - asset: assets/fonts/Quran4.ttf\n    - family: QuranFont5\n      fonts:\n        - asset: assets/fonts/Quran5.ttf\n', 1)
+              open('pubspec.yaml', 'w').write(s)
+              print('quran font added')
+          PYF
+
+      - name: Native adhan player (alarm + foreground service)
+        run: |
+          PKG=$(grep -oP 'namespace\s*=\s*"\K[^"]+' android/app/build.gradle.kts 2>/dev/null || true)
+          [ -z "$PKG" ] && PKG=com.muslim.muslim_app
+          D=$(dirname "$(find android/app/src/main -name 'MainActivity.*' | head -1)")
+          rm -f "$D"/MainActivity.*
+          cat > "$D/MainActivity.kt" <<'KOTLIN'
+          package __PKG__
+
+          import android.content.Intent
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "muslim/adhan").setMethodCallHandler { call, result ->
+                      try {
+                          when (call.method) {
+                              "schedule" -> {
+                                  Alarms.arm(this, call.argument<Int>("id")!!, call.argument<Number>("at")!!.toLong(), call.argument<String>("sound") ?: "")
+                                  result.success(true)
+                              }
+                              "alert" -> {
+                                  Alarms.arm(
+                                      this,
+                                      call.argument<Int>("id")!!,
+                                      call.argument<Number>("at")!!.toLong(),
+                                      call.argument<String>("sound") ?: "chime",
+                                      call.argument<String>("title") ?: "",
+                                      call.argument<String>("body") ?: "",
+                                      call.argument<String>("pray") ?: ""
+                                  )
+                                  result.success(true)
+                              }
+                              "cancel" -> {
+                                  Alarms.cancel(this, call.argument<Int>("id")!!)
+                                  result.success(true)
+                              }
+                              "zikr" -> {
+                                  Alarms.zikr(this)
+                                  result.success(true)
+                              }
+                              "cancelAll" -> {
+                                  Alarms.cancelAll(this)
+                                  result.success(true)
+                              }
+                              "oem" -> {
+                                  val list = listOf(
+                                      "com.hihonor.systemmanager" to "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+                                      "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+                                      "com.huawei.systemmanager" to "com.huawei.systemmanager.optimize.process.ProtectActivity",
+                                      "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity",
+                                      "com.coloros.safecenter" to "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+                                      "com.oppo.safe" to "com.oppo.safe.permission.startup.StartupAppListActivity",
+                                      "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"
+                                  )
+                                  var ok = false
+                                  for ((pkg, cls) in list) {
+                                      try {
+                                          startActivity(Intent().setClassName(pkg, cls).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                          ok = true
+                                          break
+                                      } catch (e: Exception) {
+                                      }
+                                  }
+                                  if (!ok) {
+                                      startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + packageName)))
+                                  }
+                                  result.success(ok)
+                              }
+                              "brand" -> result.success(android.os.Build.MANUFACTURER)
+                              "stop" -> {
+                                  startService(Intent(this, AdhanService::class.java).setAction("STOP"))
+                                  result.success(true)
+                              }
+                              else -> result.notImplemented()
+                          }
+                      } catch (e: Exception) {
+                          result.error("adhan", e.toString(), null)
+                      }
+                  }
+              }
+          }
+          KOTLIN
+          cat > "$D/Adhan.kt" <<'KOTLIN'
+          package __PKG__
+
+          import android.app.AlarmManager
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioAttributes
+          import android.media.AudioManager
+          import android.media.MediaPlayer
+          import android.media.RingtoneManager
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+
+          object Alarms {
+              private const val SEP = "\u001f"
+
+              private fun prefs(c: Context) = c.getSharedPreferences("adhan_alarms", Context.MODE_PRIVATE)
+
+              private fun pi(c: Context, id: Int, sound: String = "", title: String = "", body: String = "", pray: String = ""): PendingIntent =
+                  PendingIntent.getBroadcast(
+                      c, id,
+                      Intent(c, AdhanReceiver::class.java)
+                          .putExtra("id", id).putExtra("sound", sound).putExtra("title", title).putExtra("body", body).putExtra("pray", pray),
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+
+              fun arm(c: Context, id: Int, at: Long, sound: String, title: String = "", body: String = "", pray: String = "") {
+                  val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val launch = c.packageManager.getLaunchIntentForPackage(c.packageName) ?: Intent(c, MainActivity::class.java)
+                  val show = PendingIntent.getActivity(c, 0, launch, PendingIntent.FLAG_IMMUTABLE)
+                  am.setAlarmClock(AlarmManager.AlarmClockInfo(at, show), pi(c, id, sound, title, body, pray))
+                  prefs(c).edit().putString("a" + id.toString(), listOf(at.toString(), sound, title, body, pray).joinToString(SEP)).apply()
+              }
+
+              fun cancel(c: Context, id: Int) {
+                  val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  am.cancel(pi(c, id))
+                  prefs(c).edit().remove("a" + id.toString()).apply()
+              }
+
+              fun cancelAll(c: Context) {
+                  for (k in prefs(c).all.keys.toList()) {
+                      if (!k.startsWith("a")) continue
+                      val id = k.substring(1).toIntOrNull() ?: continue
+                      cancel(c, id)
+                  }
+                  prefs(c).edit().clear().apply()
+              }
+
+              fun forget(c: Context, id: Int) {
+                  prefs(c).edit().remove("a" + id.toString()).apply()
+              }
+
+              fun zikr(c: Context) {
+                  val sp = c.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                  val quiet = sp.getBoolean("flutter.zkQuiet", true)
+                  val t = listOf("صلِّ على النبي ﷺ", "اذكر الله", "لا إله إلا الله", "سبحان الله", "أستغفر الله")
+                  val ivs = (0..4).map { sp.getLong("flutter.zkEvery_" + it, 0L).toInt() }
+                  if (ivs.all { it <= 0 }) return
+                  val cal = java.util.Calendar.getInstance()
+                  cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+                  cal.set(java.util.Calendar.MINUTE, 0)
+                  cal.set(java.util.Calendar.SECOND, 0)
+                  cal.set(java.util.Calendar.MILLISECOND, 0)
+                  val start = cal.timeInMillis
+                  val now = System.currentTimeMillis()
+                  val pending = mutableListOf<Int>()
+                  for (m in 1 until 2880) {
+                      for (i in 0..4) if (ivs[i] > 0 && m % ivs[i] == 0 && i !in pending) pending.add(i)
+                      if (pending.isEmpty()) continue
+                      val j = pending.removeAt(0)
+                      val at = start + m * 60000L
+                      cal.timeInMillis = at
+                      if (at > now && (!quiet || cal.get(java.util.Calendar.HOUR_OF_DAY) in 6..22)) {
+                          arm(c, 9000000, at, "zikr_" + j, t[j], "ألا بذكر الله تطمئن القلوب", "")
+                          return
+                      }
+                  }
+              }
+
+              fun rearm(c: Context) {
+                  zikr(c)
+                  val now = System.currentTimeMillis()
+                  for ((k, v) in prefs(c).all) {
+                      val s = v as? String ?: continue
+                      if (!k.startsWith("a")) continue
+                      val id = k.substring(1).toIntOrNull() ?: continue
+                      val p: List<String>
+                      if (s.contains(SEP)) {
+                          p = s.split(SEP)
+                      } else {
+                          val i = s.indexOf('|')
+                          if (i < 0) continue
+                          p = listOf(s.substring(0, i), s.substring(i + 1))
+                      }
+                      val at = p[0].toLongOrNull() ?: continue
+                      if (at > now) arm(c, id, at, p.getOrElse(1) { "" }, p.getOrElse(2) { "" }, p.getOrElse(3) { "" }, p.getOrElse(4) { "" })
+                  }
+              }
+          }
+
+          class AdhanReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  if (i.action == Intent.ACTION_BOOT_COMPLETED || i.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+                      Alarms.rearm(c)
+                      return
+                  }
+                  val id = i.getIntExtra("id", 0)
+                  if (id != 0) Alarms.forget(c, id)
+                  if (id in 9000000..9000004) Alarms.zikr(c)
+                  val s = Intent(c, AdhanService::class.java)
+                      .putExtra("id", id)
+                      .putExtra("sound", i.getStringExtra("sound") ?: "")
+                      .putExtra("title", i.getStringExtra("title") ?: "")
+                      .putExtra("body", i.getStringExtra("body") ?: "")
+                      .putExtra("pray", i.getStringExtra("pray") ?: "")
+                  if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(s) else c.startService(s)
+              }
+          }
+
+          // زر "صليت" في تنبيه التذكير: يسجّل الصلاة ويلغي باقي التذكيرات بدون فتح التطبيق
+          class PrayedReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  val p = (i.getStringExtra("pray") ?: "").split("|")
+                  val k = if (p.size >= 2) p[1].toIntOrNull() else null
+                  if (k != null) {
+                      val sp = c.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                      val key = "flutter.pray_" + p[0]
+                      val cur = try {
+                          sp.getLong(key, 0L)
+                      } catch (e: Exception) {
+                          0L
+                      }
+                      sp.edit().putLong(key, cur or (1L shl k)).apply()
+                      if (p.size >= 3) {
+                          for (x in p[2].split(",")) {
+                              val id = x.toIntOrNull() ?: continue
+                              Alarms.cancel(c, id)
+                          }
+                      }
+                  }
+                  val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.cancel(i.getIntExtra("nid", 0))
+              }
+          }
+
+          class AdhanService : Service() {
+              private var mp: MediaPlayer? = null
+              private var wl: PowerManager.WakeLock? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              private fun attrs(): AudioAttributes =
+                  AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+
+              @Suppress("DEPRECATION")
+              private fun ver(): Int = try {
+                  packageManager.getPackageInfo(packageName, 0).versionCode
+              } catch (e: Exception) {
+                  0
+              }
+
+              @Suppress("DEPRECATION")
+              private fun postAlert(nm: NotificationManager, id: Int, title: String, body: String, pray: String) {
+                  val ch = "alerts_v1"
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val c = NotificationChannel(ch, "تنبيهات الصلاة والتذكيرات", NotificationManager.IMPORTANCE_HIGH)
+                      c.setSound(null, null)
+                      c.enableVibration(true)
+                      nm.createNotificationChannel(c)
+                  }
+                  val launch = packageManager.getLaunchIntentForPackage(packageName) ?: Intent(this, MainActivity::class.java)
+                  val content = PendingIntent.getActivity(this, id, launch, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                  val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, ch) else Notification.Builder(this)
+                  b.setSmallIcon(android.R.drawable.ic_popup_reminder)
+                      .setContentTitle(title)
+                      .setContentText(body)
+                      .setStyle(Notification.BigTextStyle().bigText(body))
+                      .setAutoCancel(true)
+                      .setContentIntent(content)
+                  if (pray.isNotEmpty()) {
+                      val act = PendingIntent.getBroadcast(
+                          this, id,
+                          Intent(this, PrayedReceiver::class.java).putExtra("pray", pray).putExtra("nid", id),
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                      b.addAction(android.R.drawable.ic_menu_agenda, "صليت ✅", act)
+                  }
+                  nm.notify(id, b.build())
+              }
+
+              private fun play(sound: String, alert: Boolean) {
+                  val p = MediaPlayer()
+                  try {
+                      p.setAudioAttributes(attrs())
+                      try {
+                          val own = java.io.File(getDir("flutter", Context.MODE_PRIVATE), "voice/" + sound)
+                          if (alert && own.exists()) {
+                              p.setDataSource(own.absolutePath)
+                          } else if (sound.startsWith("file:")) {
+                              p.setDataSource(sound.substring(5))
+                          } else {
+                              val dir = if (alert) "alerts" else "sounds"
+                              val f = java.io.File(cacheDir, ver().toString() + "_" + dir + "_" + sound + ".mp3")
+                              if (!f.exists()) {
+                                  assets.open("flutter_assets/assets/" + dir + "/" + sound + ".mp3").use { inp -> f.outputStream().use { out -> inp.copyTo(out) } }
+                              }
+                              p.setDataSource(f.absolutePath)
+                          }
+                          p.prepare()
+                      } catch (e: Exception) {
+                          p.reset()
+                          p.setAudioAttributes(attrs())
+                          p.setDataSource(this, RingtoneManager.getDefaultUri(if (alert) RingtoneManager.TYPE_NOTIFICATION else RingtoneManager.TYPE_ALARM))
+                          p.prepare()
+                      }
+                      p.setOnCompletionListener { stopSelf() }
+                      p.setOnErrorListener { _, _, _ ->
+                          stopSelf()
+                          true
+                      }
+                      try {
+                          mp?.release()
+                      } catch (e: Exception) {
+                      }
+                      p.start()
+                      mp = p
+                  } catch (e: Exception) {
+                      stopSelf()
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == "STOP") {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  val title = intent?.getStringExtra("title") ?: ""
+                  val body = intent?.getStringExtra("body") ?: ""
+                  val pray = intent?.getStringExtra("pray") ?: ""
+                  val nid = intent?.getIntExtra("id", 0) ?: 0
+                  val alert = title.isNotEmpty()
+
+                  val ch = "adhan_play"
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel(ch, "Adhan playback", NotificationManager.IMPORTANCE_LOW))
+                  val stop = PendingIntent.getService(this, 1, Intent(this, AdhanService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
+                  val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, ch) else Notification.Builder(this)
+                  val n = b.setSmallIcon(android.R.drawable.ic_media_play)
+                      .setContentTitle(if (alert) title else "الأذان")
+                      .setContentText(if (alert) body else "اضغط لإيقاف الأذان")
+                      .setContentIntent(stop)
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(77, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) else startForeground(77, n)
+
+                  if (alert) {
+                      try {
+                          postAlert(nm, nid, title, body, pray)
+                      } catch (e: Exception) {
+                      }
+                  }
+                  try {
+                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                      wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "muslim:adhan")
+                      wl?.acquire(10 * 60 * 1000L)
+                  } catch (e: Exception) {
+                  }
+                  try {
+                      val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      if (am.getStreamVolume(AudioManager.STREAM_ALARM) == 0) {
+                          am.setStreamVolume(AudioManager.STREAM_ALARM, (am.getStreamMaxVolume(AudioManager.STREAM_ALARM) * 0.6).toInt(), 0)
+                      }
+                  } catch (e: Exception) {
+                  }
+                  if (alert && mp?.isPlaying == true) return START_NOT_STICKY
+                  play(intent?.getStringExtra("sound") ?: "", alert)
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  try {
+                      mp?.release()
+                  } catch (e: Exception) {
+                  }
+                  try {
+                      if (wl?.isHeld == true) wl?.release()
+                  } catch (e: Exception) {
+                  }
+                  super.onDestroy()
+              }
+          }
+          KOTLIN
+          sed -i "s/__PKG__/$PKG/" "$D/MainActivity.kt" "$D/Adhan.kt"
+          echo "native files in $D (package $PKG)"
+
+      - name: Generate app icon
+        run: |
+          python3 -m pip install -q pillow --break-system-packages || python3 -m pip install -q pillow
+          python3 - <<'PY'
+          import math
+          from PIL import Image, ImageDraw
+          S = 1024
+          def sym(sc):
+              L = Image.new('RGBA', (S, S), (0, 0, 0, 0)); d = ImageDraw.Draw(L); c = S / 2
+              r = 300 * sc
+              d.ellipse([c - 30*sc - r, c + 10*sc - r, c - 30*sc + r, c + 10*sc + r], fill=(212, 175, 55, 255))
+              r2 = 250 * sc
+              d.ellipse([c + 70*sc - r2, c - 10*sc - r2, c + 70*sc + r2, c - 10*sc + r2], fill=(0, 0, 0, 0))
+              pts = []
+              for i in range(10):
+                  a = -math.pi / 2 + i * math.pi / 5
+                  rad = (80 if i % 2 == 0 else 34) * sc
+                  pts.append((c + 175*sc + rad * math.cos(a), c - 15*sc + rad * math.sin(a)))
+              d.polygon(pts, fill=(212, 175, 55, 255))
+              return L
+          bg = Image.new('RGB', (S, S)); b = ImageDraw.Draw(bg)
+          for y in range(S):
+              t = y / S
+              b.line([(0, y), (S, y)], fill=(int(15*(1-t)+4*t), int(122*(1-t)+32*t), int(95*(1-t)+27*t)))
+          icon = bg.convert('RGBA'); icon.alpha_composite(sym(1.0)); icon.save('assets/icon.png')
+          sym(0.68).save('assets/icon_fg.png')
+          PY
+          cat > flutter_launcher_icons.yaml <<'Y'
+          flutter_launcher_icons:
+            android: true
+            ios: false
+            image_path: "assets/icon.png"
+            adaptive_icon_background: "#0B4A3C"
+            adaptive_icon_foreground: "assets/icon_fg.png"
+          Y
+          dart run flutter_launcher_icons
+
+      - name: Android config (permissions, name, desugaring)
+        run: |
+          python3 - <<'PY'
+          import os, re
+          m = 'android/app/src/main/AndroidManifest.xml'
+          t = open(m, encoding='utf-8').read()
+          perm = ''.join('<uses-permission android:name="android.permission.%s"/>' % p for p in ['ACCESS_FINE_LOCATION', 'POST_NOTIFICATIONS', 'RECEIVE_BOOT_COMPLETED', 'VIBRATE', 'INTERNET', 'WAKE_LOCK', 'SCHEDULE_EXACT_ALARM', 'USE_EXACT_ALARM', 'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'RECORD_AUDIO'])
+          q = '<intent><action android:name="android.speech.RecognitionService"/></intent>'
+          if '<queries>' in t:
+              t = t.replace('<queries>', '<queries>' + q, 1)
+          else:
+              perm += '<queries>' + q + '</queries>'
+          rec = ('<receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver"/>'
+                 '<receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">'
+                 '<intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/>'
+                 '<action android:name="android.intent.action.MY_PACKAGE_REPLACED"/></intent-filter></receiver>'
+                 '<service android:name=".AdhanService" android:exported="false" android:foregroundServiceType="mediaPlayback"/>'
+                 '<receiver android:name=".PrayedReceiver" android:exported="false"/>'
+                 '<receiver android:name=".AdhanReceiver" android:exported="false"><intent-filter>'
+                 '<action android:name="android.intent.action.BOOT_COMPLETED"/>'
+                 '<action android:name="android.intent.action.MY_PACKAGE_REPLACED"/></intent-filter></receiver>')
+          t = t.replace('<application', perm + '<application android:usesCleartextTraffic="true"', 1).replace('</application>', rec + '</application>', 1)
+          t = t.replace('android:label="muslim_app"', 'android:label="مسلم"')
+          open(m, 'w', encoding='utf-8').write(t)
+          g = 'android/app/build.gradle.kts'
+          if os.path.exists(g):
+              s = open(g).read()
+              s = re.sub(r'compileSdk\s*=\s*[^\n]+', 'compileSdk = 37', s, count=1)
+              s = s.replace('compileOptions {', 'compileOptions {\n        isCoreLibraryDesugaringEnabled = true', 1)
+              s += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
+          else:
+              g = 'android/app/build.gradle'
+              s = open(g).read()
+              s = re.sub(r'compileSdk(Version)?\s*=?\s*[^\n]+', 'compileSdk 37', s, count=1)
+              s = s.replace('compileOptions {', 'compileOptions {\n        coreLibraryDesugaringEnabled true', 1)
+              s += "\ndependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'\n}\n"
+          open(g, 'w').write(s)
+          KT = '''
+          subprojects {
+              val bump = Action<Project> {
+                  if (name != "app") {
+                      try {
+                          val ext = extensions.findByName("android")
+                          if (ext != null) {
+                              val m = ext.javaClass.methods.firstOrNull { it.name == "setCompileSdk" && it.parameterCount == 1 }
+                                  ?: ext.javaClass.methods.firstOrNull { it.name == "compileSdkVersion" && it.parameterTypes.firstOrNull() == Int::class.javaPrimitiveType }
+                              if (m != null) { m.isAccessible = true; m.invoke(ext, 37) }
+                          }
+                      } catch (e: Throwable) { println("compileSdk bump skipped for " + name + ": " + e) }
+                  }
+              }
+              if (state.executed) bump.execute(this) else afterEvaluate(bump)
+              tasks.configureEach {
+                  if (name.startsWith("lintVital")) enabled = false
+              }
+          }
+          '''
+          GR = '''
+          subprojects {
+              def bump = { p ->
+                  if (p.name != 'app' && p.extensions.findByName('android') != null) {
+                      try { p.android.compileSdkVersion 37 } catch (Throwable t) { println "skip ${p.name}: $t" }
+                  }
+              }
+              if (state.executed) { bump(project) } else { afterEvaluate { bump(it) } }
+              tasks.configureEach { t -> if (t.name.startsWith('lintVital')) t.enabled = false }
+          }
+          '''
+          PRO = '''-keepattributes Signature
+          -keepattributes *Annotation*
+          -keepattributes EnclosingMethod
+          -keepattributes InnerClasses
+          -dontwarn sun.misc.**
+          -keep class com.dexterous.** { *; }
+          -keep class com.google.gson.** { *; }
+          -keep class com.google.gson.reflect.TypeToken { *; }
+          -keep class * extends com.google.gson.reflect.TypeToken
+          -keep class * implements com.google.gson.TypeAdapterFactory
+          -keep class * implements com.google.gson.JsonSerializer
+          -keep class * implements com.google.gson.JsonDeserializer
+          -keep public class * implements java.lang.reflect.Type
+          '''
+          open('android/app/proguard-rules.pro', 'w').write('\n'.join(l.strip() for l in PRO.strip().split('\n')) + '\n')
+          app = 'android/app/build.gradle.kts'
+          if os.path.exists(app):
+              a = open(app).read()
+              a = a.replace('release {', 'release {\n            isMinifyEnabled = false\n            isShrinkResources = false\n            proguardFiles("proguard-rules.pro")', 1)
+          else:
+              app = 'android/app/build.gradle'
+              a = open(app).read()
+              a = a.replace('release {', "release {\n            minifyEnabled false\n            shrinkResources false\n            proguardFiles 'proguard-rules.pro'", 1)
+          open(app, 'w').write(a)
+          r = 'android/build.gradle.kts'
+          if os.path.exists(r):
+              open(r, 'a').write(KT)
+          else:
+              open('android/build.gradle', 'a').write(GR)
+          PY
+          grep -n "compileSdk\|isMinifyEnabled\|minifyEnabled\|proguard" android/app/build.gradle* || true
+
+      - name: Accept Android licenses and install NDK
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.11902837" "cmake;3.22.1"
+
+      - name: Build release APK
+        run: flutter build apk --release --no-shrink --build-number=${{ github.run_number }} --build-name=1.0.${{ github.run_number }} --dart-define=BUILD=${{ github.run_number }} --dart-define=REPO=${{ github.repository }} --split-per-abi --target-platform android-arm,android-arm64,android-x64 --obfuscate --split-debug-info=build/symbols
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muslim-apk
+          path: build/app/outputs/flutter-apk/app-*-release.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alerts
+          path: assets/alerts
+
+      - name: Publish release (for in-app updates)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd build/app/outputs/flutter-apk
+          gh release create "v1.0.${{ github.run_number }}" app-*-release.apk --title "Muslim 1.0.${{ github.run_number }}" --notes "Build ${{ github.run_number }}. Android: app-arm64-v8a-release.apk لمعظم الهواتف. iOS: muslim-ios-unsigned.ipa (غير موقّع، يحتاج AltStore أو Sideloadly للتثبيت)." --latest
+
+  ios:
+    needs: build
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download app data
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: appdata
+          path: assets/data
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: alerts
+          path: assets/alerts
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build unsigned iOS app
+        run: |
+          cp -r lib /tmp/lib_src
+          flutter create . --platforms ios --project-name muslim_app --org com.muslim
+          cp -r /tmp/lib_src/. lib/
+          flutter pub add adhan geolocator shared_preferences flutter_compass quran timezone audioplayers record whisper_flutter_new file_picker:^8.1.2 path_provider permission_handler url_launcher flutter_local_notifications:17.2.4 speech_to_text:^7.0.0
+          mkdir -p assets/data
+          python3 - <<'PYA'
+          s = open('pubspec.yaml').read()
+          s = s.replace('\nflutter:\n', '\nflutter:\n  assets:\n    - assets/data/\n    - assets/alerts/\n', 1)
+          open('pubspec.yaml', 'w').write(s)
+          PYA
+          mkdir -p assets/fonts
+          curl -fsSL -o assets/fonts/Quran.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/amiriquran/AmiriQuran-Regular.ttf || echo "font download failed"
+          curl -fsSL -o assets/fonts/Quran2.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf || cp assets/fonts/Quran.ttf assets/fonts/Quran2.ttf
+          curl -fsSL -o assets/fonts/Quran3.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/scheherazadenew/ScheherazadeNew-Regular.ttf || cp assets/fonts/Quran.ttf assets/fonts/Quran3.ttf
+          curl -fsSL -o assets/fonts/Quran4.ttf https://raw.githubusercontent.com/raflyfahrezi/KFGQPC-Uthmanic-Script-HAFS-Regular/master/arabic.otf || cp assets/fonts/Quran.ttf assets/fonts/Quran4.ttf
+          curl -fsSL -o assets/fonts/Quran5.ttf https://raw.githubusercontent.com/AbuYusof/Quran-Fonts-HAFS-Uthmanic-Colored-By-Tajweed-Ruls/main/Fonts/KFGQPCHAFSColored-Bold.ttf || cp assets/fonts/Quran.ttf assets/fonts/Quran5.ttf
+          python3 - <<'PYF'
+          import os
+          f = 'assets/fonts/Quran.ttf'
+          if os.path.exists(f) and os.path.getsize(f) > 50000:
+              s = open('pubspec.yaml').read()
+              s = s.replace('\nflutter:\n', '\nflutter:\n  fonts:\n    - family: QuranFont\n      fonts:\n        - asset: assets/fonts/Quran.ttf\n    - family: QuranFont2\n      fonts:\n        - asset: assets/fonts/Quran2.ttf\n    - family: QuranFont3\n      fonts:\n        - asset: assets/fonts/Quran3.ttf\n    - family: QuranFont4\n      fonts:\n        - asset: assets/fonts/Quran4.ttf\n    - family: QuranFont5\n      fonts:\n        - asset: assets/fonts/Quran5.ttf\n', 1)
+              open('pubspec.yaml', 'w').write(s)
+              print('quran font added')
+          PYF
+          /usr/libexec/PlistBuddy -c "Add :NSLocationWhenInUseUsageDescription string 'We need your location to calculate prayer times and Qibla direction'" ios/Runner/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'Microphone is used to listen to your Quran recitation'" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string 'Speech recognition checks your Quran recitation against the text'" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Muslim" ios/Runner/Info.plist || true
+          flutter build ios --release --no-codesign --build-number=${{ github.run_number }} --build-name=1.0.${{ github.run_number }} --dart-define=BUILD=${{ github.run_number }} --dart-define=REPO=${{ github.repository }}
+          mkdir -p Payload
+          test -f build/ios/iphoneos/Runner.app/Frameworks/App.framework/App || { echo "IOS APP IS EMPTY"; exit 1; }
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qry muslim-ios-unsigned.ipa Payload
+
+      - name: Keep IPA as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muslim-ios-ipa
+          path: muslim-ios-unsigned.ipa
+
+      - name: Attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v1.0.${{ github.run_number }}" muslim-ios-unsigned.ipa --clobber
+
+  model:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check existing model
+        id: chk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view quran-model --repo ${{ github.repository }} >/dev/null 2>&1; then echo "have=1" >> $GITHUB_OUTPUT; else echo "have=0" >> $GITHUB_OUTPUT; fi
+      - name: Convert Quran model to ggml and publish
+        if: steps.chk.outputs.have == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q transformers numpy huggingface_hub safetensors
+          git clone --depth 1 https://github.com/ggerganov/whisper.cpp
+          git clone --depth 1 https://github.com/openai/whisper
+          python3 -c "from huggingface_hub import snapshot_download as s; s('tarteel-ai/whisper-base-ar-quran', local_dir='hf', allow_patterns=['*.json','*.txt','model.safetensors'])"
+          mkdir out
+          python3 whisper.cpp/models/convert-h5-to-ggml.py hf whisper out
+          cp out/ggml-model.bin ggml-base.bin
+          ls -la ggml-base.bin
+          gh release create quran-model ggml-base.bin --repo ${{ github.repository }} --title "Quran model" --notes "On-device Quran recitation model"
