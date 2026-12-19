@@ -30,6 +30,7 @@ part 'part_d.dart';
 part 'part_tasmee.dart';
 part 'part_new.dart';
 part 'part_v16.dart';
+part 'part_calendar.dart';
 
 const kRepo = String.fromEnvironment('REPO');
 const kBuild = int.fromEnvironment('BUILD', defaultValue: 0);

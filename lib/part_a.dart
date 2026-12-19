@@ -76,6 +76,8 @@ class AllFeatures extends StatelessWidget {
       ('حاسبة الزكاة', Icons.calculate_rounded, const Color(0xFF26A69A), const ZakatPage()),
       ('المصحف', Icons.menu_book_rounded, const Color(0xFFB8860B), const SurahList()),
       ('مواقيت الصلاة', Icons.access_time_filled_rounded, const Color(0xFFD9534F), const PrayerPage()),
+      ('التقويم الإسلامي', Icons.calendar_month_rounded, const Color(0xFF4DB6AC), const CalendarPage()),
+      ('لوحة العبادة', Icons.insights_rounded, gold, const LifeDashboard()),
       ('القبلة', Icons.explore_rounded, const Color(0xFF16A085), const QiblaPage()),
       ('المسبحة', Icons.touch_app_rounded, const Color(0xFF8E5BD0), const Tasbih()),
       ('أسماء الله الحسنى', Icons.auto_awesome_rounded, gold, const NamesPage()),

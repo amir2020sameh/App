@@ -240,10 +240,17 @@ class _DashS extends State<Dashboard> {
                   const Text('السلام عليكم ورحمة الله', style: TextStyle(color: Colors.white70, fontSize: 13)),
                   const SizedBox(height: 2),
                   Text(g, style: const TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 10),
-                  Text('${dayNames[n.weekday - 1]} ${n.day} ${monthNames[n.month - 1]} ${n.year}', style: const TextStyle(color: Colors.white, fontSize: 14)),
-                  const SizedBox(height: 2),
-                  Text(hijriNow(), style: const TextStyle(color: gold, fontSize: 14, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => go(const CalendarPage()),
+                      child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            Text('${dayNames[n.weekday - 1]} ${n.day} ${monthNames[n.month - 1]} ${n.year}', style: const TextStyle(color: Colors.white, fontSize: 14)),
+                            const SizedBox(height: 2),
+                            Text(hijriNow(), style: const TextStyle(color: gold, fontSize: 14, fontWeight: FontWeight.w600)),
+                          ]))),
                 ])),
                 IconButton(
                     tooltip: 'الإعدادات',
